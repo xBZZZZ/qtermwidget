@@ -1181,6 +1181,66 @@ void TerminalDisplay::processFilters()
     update( preUpdateHotSpots | postUpdateHotSpots );
 }
 
+static bool contains_blinker(
+    const size_t lines,
+    const size_t columns,
+
+    const Character* __restrict__ const img,
+    const size_t img_stride
+)
+{
+    for (size_t y = 0; y < lines; ++y)
+        for (size_t x = 0; x < columns; ++x)
+            if (img[img_stride*y + x].rendition & RE_BLINK)
+                return true;
+    return false;
+}
+
+static void updateImage_big_loop(
+    const size_t lines,
+    const size_t columns,
+
+    Character* __restrict__ const old_img,
+    const size_t old_img_stride,
+
+    const Character* __restrict__ const new_img,
+    const size_t new_img_stride,
+
+    const LineProperty* __restrict__ const line_properties,
+    const size_t line_properties_len,
+
+    QRegion* __restrict__ const out_region,
+    const int line_xoff,
+    const int line_yoff,
+    const int line_width,
+    const int line_height
+)
+{
+    for (size_t y = 0; y < lines; ++y)
+    {
+        Character* const old_line = &old_img[old_img_stride*y];
+        const Character* const new_line = &new_img[new_img_stride*y];
+
+        static_assert(__has_unique_object_representations(Character), "code below with memcmp assumes struct Character has no padding");
+        if (memcmp(old_line, new_line, columns*sizeof(Character)))
+        {
+            memcpy(old_line, new_line, columns*sizeof(Character));
+        }
+        else if (y < line_properties_len && (line_properties[y] & LINE_DOUBLEHEIGHT))
+        {
+            //both the top and bottom halves of double height _lines must always be redrawn
+            //although both top and bottom halves contain the same characters, only
+            //the top one is actually
+            //drawn.
+        }
+        else
+        {
+            continue;
+        }
+        *out_region |= QRect(line_xoff, line_yoff + line_height*(int)y, line_width, line_height);
+    }
+}
+
 void TerminalDisplay::updateImage()
 {
   if ( !_screenWindow )
@@ -1200,169 +1260,67 @@ void TerminalDisplay::updateImage()
   }
 
   Character* const newimg = _screenWindow->getImage();
-  int lines = _screenWindow->windowLines();
-  int columns = _screenWindow->windowColumns();
+  const int lines = _screenWindow->windowLines();
+  const int columns = _screenWindow->windowColumns();
 
   setScroll( _screenWindow->currentLine() , _screenWindow->lineCount() );
 
-  Q_ASSERT( this->_usedLines <= this->_lines );
-  Q_ASSERT( this->_usedColumns <= this->_columns );
+  Q_ASSERT( _usedLines <= _lines );
+  Q_ASSERT( _usedColumns <= _columns );
 
-  int y,x,len;
+  const int linesToUpdate = qMax(0, qMin(_lines, lines));
+  const int columnsToUpdate = qMax(0, qMin(_columns, columns));
 
-  QPoint tL  = contentsRect().topLeft();
-  int    tLx = tL.x();
-  int    tLy = tL.y();
-  _hasBlinker = false;
+  const QRect contentsRect = QWidget::contentsRect();
+  const int line_xoff = contentsRect.x() + _leftMargin;
+  const int line_yoff = contentsRect.y() + _topMargin;
 
-  CharacterColor cf;       // undefined
-  CharacterColor _clipboard;       // undefined
-  int cr  = -1;   // undefined
+  _hasBlinker = contains_blinker(
+    linesToUpdate,
+    columnsToUpdate,
 
-  const int linesToUpdate = qMin(this->_lines, qMax(0,lines  ));
-  const int columnsToUpdate = qMin(this->_columns,qMax(0,columns));
+    newimg,
+    columns
+  );
 
-  wchar_t *disstrU = new wchar_t[columnsToUpdate];
-  char *dirtyMask = new char[columnsToUpdate+2];
   QRegion dirtyRegion;
+  updateImage_big_loop(
+    linesToUpdate,
+    columnsToUpdate,
 
-  for (y = 0; y < linesToUpdate; ++y)
-  {
-    const Character*       currentLine = &_image[y*this->_columns];
-    const Character* const newLine = &newimg[y*columns];
+    _image,
+    _columns,
 
-    bool updateLine = false;
+    newimg,
+    columns,
 
-    // The dirty mask indicates which characters need repainting. We also
-    // mark surrounding neighbours dirty, in case the character exceeds
-    // its cell boundaries
-    memset(dirtyMask, 0, columnsToUpdate+2);
+    _lineProperties.constData(),
+    _lineProperties.size(),
 
-    for( x = 0 ; x < columnsToUpdate ; ++x)
-    {
-        if ( newLine[x] != currentLine[x] )
-        {
-            dirtyMask[x] = true;
-        }
-    }
-
-    QFontMetrics fm(font());
-    if (!_resizing) { // not while _resizing, we're expecting a paintEvent
-    for (x = 0; x < columnsToUpdate; ++x)
-    {
-      if ((newLine[x].rendition & RE_BLINK) != 0) {
-        _hasBlinker = true;
-      }
-
-      // Start drawing if this character or the next one differs.
-      // We also take the next one into account to handle the situation
-      // where characters exceed their cell width.
-      if (dirtyMask[x])
-      {
-        wchar_t c = newLine[x+0].character;
-        if ( !c )
-            continue;
-        int p = 0;
-        disstrU[p++] = c; //fontMap(c);
-        bool lineDraw = isLineChar(newLine[x+0]);
-        bool doubleWidth = (x+1 == columnsToUpdate) ? false : (newLine[x+1].character == 0);
-        int charWidth = fm.horizontalAdvance(QChar(c));
-        bool bigWidth = _fixedFont && !doubleWidth && charWidth > _fontWidth;
-        bool smallWidth = _fixedFont && charWidth < _fontWidth;
-        cr = newLine[x].rendition;
-        _clipboard = newLine[x].backgroundColor;
-        if (newLine[x].foregroundColor != cf) cf = newLine[x].foregroundColor;
-        int lln = columnsToUpdate - x;
-        for (len = 1; len < lln; ++len)
-        {
-            const Character& ch = newLine[x+len];
-
-            if (!ch.character)
-                continue; // Skip trailing part of multi-col chars.
-
-            bool nextIsDoubleWidth = (x+len+1 == columnsToUpdate) ? false : (newLine[x+len+1].character == 0);
-            int nxtCharWidth = fm.horizontalAdvance(QChar(newLine[x+len].character));
-            bool nextIsbigWidth = _fixedFont && !nextIsDoubleWidth && nxtCharWidth > _fontWidth;
-            bool nextIsSmallWidth = _fixedFont && newLine[x+len].character && nxtCharWidth < _fontWidth;
-
-            if (ch.foregroundColor != cf ||
-                ch.backgroundColor != _clipboard ||
-                ch.rendition != cr ||
-                !dirtyMask[x+len] ||
-                isLineChar(ch) != lineDraw ||
-                nextIsDoubleWidth != doubleWidth ||
-                bigWidth || nextIsbigWidth ||
-                smallWidth || nextIsSmallWidth)
-            {
-                break;
-            }
-
-          disstrU[p++] = c; //fontMap(c);
-        }
-
-        std::wstring unistr(disstrU, p);
-
-        bool saveFixedFont = _fixedFont;
-        if (lineDraw)
-           _fixedFont = false;
-        if (doubleWidth)
-           _fixedFont = false;
-
-        updateLine = true;
-
-        _fixedFont = saveFixedFont;
-        x += len - 1;
-      }
-
-    }
-    }
-
-    //both the top and bottom halves of double height _lines must always be redrawn
-    //although both top and bottom halves contain the same characters, only
-    //the top one is actually
-    //drawn.
-    if (_lineProperties.count() > y) {
-        if ((_lineProperties[y] & LINE_DOUBLEHEIGHT) != 0) {
-            updateLine = true;
-        }
-    }
-
-    // if the characters on the line are different in the old and the new _image
-    // then this line must be repainted.
-    if (updateLine)
-    {
-        // add the area occupied by this line to the region which needs to be
-        // repainted
-        QRect dirtyRect = QRect( _leftMargin+tLx ,
-                                 _topMargin+tLy+_fontHeight*y ,
-                                 _fontWidth * columnsToUpdate ,
-                                 _fontHeight );
-
-        dirtyRegion |= dirtyRect;
-    }
-
-    // replace the line of characters in the old _image with the
-    // current line of the new _image
-    memcpy((void*)currentLine,(const void*)newLine,columnsToUpdate*sizeof(Character));
-  }
+    &dirtyRegion,
+    line_xoff,
+    line_yoff,
+    _fontWidth*columnsToUpdate,
+    _fontHeight
+  );
 
   // if the new _image is smaller than the previous _image, then ensure that the area
   // outside the new _image is cleared
   if ( linesToUpdate < _usedLines )
   {
-    dirtyRegion |= QRect(   _leftMargin+tLx ,
-                            _topMargin+tLy+_fontHeight*linesToUpdate ,
-                            _fontWidth * this->_columns ,
+    dirtyRegion |= QRect(   line_xoff ,
+                            line_yoff + _fontHeight*linesToUpdate ,
+                            _fontWidth * _columns ,
                             _fontHeight * (_usedLines-linesToUpdate) );
   }
   _usedLines = linesToUpdate;
 
   if ( columnsToUpdate < _usedColumns )
   {
-    dirtyRegion |= QRect(   _leftMargin+tLx+columnsToUpdate*_fontWidth ,
-                            _topMargin+tLy ,
+    dirtyRegion |= QRect(   line_xoff + columnsToUpdate*_fontWidth ,
+                            line_yoff ,
                             _fontWidth * (_usedColumns-columnsToUpdate) ,
-                            _fontHeight * this->_lines );
+                            _fontHeight * _lines );
   }
   _usedColumns = columnsToUpdate;
 
@@ -1373,9 +1331,6 @@ void TerminalDisplay::updateImage()
 
   if ( _hasBlinker && !_blinkTimer->isActive()) _blinkTimer->start( TEXT_BLINK_DELAY );
   if (!_hasBlinker && _blinkTimer->isActive()) { _blinkTimer->stop(); _blinking = false; }
-  delete[] dirtyMask;
-  delete[] disstrU;
-
 }
 
 void TerminalDisplay::showResizeNotification()

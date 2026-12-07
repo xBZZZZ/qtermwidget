@@ -77,7 +77,7 @@ public:
             CharacterColor  _b = CharacterColor(COLOR_SPACE_DEFAULT,DEFAULT_BACK_COLOR),
             quint8  _r = DEFAULT_RENDITION,
             quint16 _hyperlinkId = 0)
-       : character(_c), rendition(_r), foregroundColor(_f), backgroundColor(_b), hyperlinkId(_hyperlinkId) {}
+       : character(_c), rendition(_r), zero_byte_to_make_Character_comparable_with_memcmp(0), foregroundColor(_f), backgroundColor(_b), hyperlinkId(_hyperlinkId) {}
 
   /** The unicode character value for this character.
    *
@@ -88,6 +88,8 @@ public:
 
   /** A combination of RENDITION flags which specify options for drawing the character. */
   quint8  rendition;
+
+  quint8  zero_byte_to_make_Character_comparable_with_memcmp;
 
   /** The foreground color used to draw this character. */
   CharacterColor  foregroundColor;
